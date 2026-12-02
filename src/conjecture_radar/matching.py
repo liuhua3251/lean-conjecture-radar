@@ -90,6 +90,35 @@ def available(body):
     return any(GRABS.match(s) for s in checked) and not any(CLAIM.match(s) for s in checked)
 
 
+def issue_subject(body):
+    """Keep quoted statements and identifiers while removing GitHub template prompts."""
+    prompts = (
+        "a description, ideally with some reference", "a clear and concise description of what",
+        "please also add a permalink here", "if available provide a (counter)example",
+        "showing that the formalization does not faithfully represent", "if available a suggestion of how",
+        "add any other context about the problem here", "mathematical context that needs to be formalized",
+        "consider linking any open mathlib", "[copy the main statement from erdosproblems.com here]",
+        "https://www.erdosproblems.com/[put a number here!]", "status: open",
+    )
+    headings = {
+        "what is the conjecture", "what is the erdos problem?", "prerequisites needed",
+        "choose either option", "describe the misformalization", "trivial proof/disproof",
+        "suggested fix", "additional context", "ams categories",
+    }
+    subject = []
+    for raw in re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.S).splitlines():
+        line = re.sub(r"^(?:\s*>)+\s*", "", raw).strip()
+        if line.startswith("#"):
+            line = line.lstrip("#").strip()
+            if fold(line) in headings or line.lower().startswith("[ams categories]"):
+                continue
+        if (not line or line.startswith(("```", "~~~")) or line.lower().startswith(prompts)
+                or re.match(r"(?:[-*+]\s+)?(?:\[[ xX]\]|ams[- :])", line, re.I)):
+            continue
+        subject.append(line)
+    return "\n".join(subject)
+
+
 def identities(text):
     normalized = fold(text)
     result = set()
@@ -330,17 +359,19 @@ def rank_issues(scan, feeds):
     index = Index(scan, feeds, with_local=True)
     rows = []
     for item in feeds.get("issues", {}).get("records", []):
-        title, body = str(item.get("title", "")), prose(item.get("body", ""))
+        title, body = str(item.get("title", "")), str(item.get("body") or "")
         if fold(item.get("state", "")) != "open" or item.get("assignees") or not available(body):
             continue
-        ids = identities(title) | identities(body)
-        ams = {int(s) for s in re.findall(r"\bams[-\s:]+(\d{1,2})\b", fold(body))}
+        subject = issue_subject(body)
+        ids = identities(title) | identities(subject)
+        ams = {int(s) for s in re.findall(r"\bams[-\s:]+(\d{1,2})\b", fold(prose(body)))}
         for label in item.get("labels", []):
             name = label.get("name", "") if isinstance(label, dict) else str(label)
             ams.update(map(int, re.findall(r"\bams[-\s:]+(\d{1,2})\b", fold(name))))
         number = item.get("number")
         is_correction = any("misformalization fixed" in c for c in checked_choices(body))
-        status, hits = assess(index, ids, words(title), number=number, is_correction=is_correction)
+        status, hits = assess(index, ids, words(title) | words(subject), number=number,
+                              is_correction=is_correction)
         rows.append(dict(item, title=title, topic=", ".join(sorted({family for family, _ in ids})) or "Other",
                          ams=sorted(ams), status=status, evidence=hits))
     return sorted(rows, key=row_order)

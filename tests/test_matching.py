@@ -135,6 +135,20 @@ class MatchingTest(unittest.TestCase):
         f["pulls"] = feed([pr(body="We study a unique Hadamard configuration.")])
         self.assertEqual(rank_issues({"files": []}, f)[0]["status"], "review")
 
+    def test_checked_issue_uses_the_statement_inside_its_body(self):
+        f = feeds()
+        checked = "- [x] This issue is up for grabs"
+        body = "### What is the conjecture\n> Does this Hadamard configuration exist?\n" + checked
+        f["issues"] = feed([issue(title="New conjecture", body=body)])
+        f["pulls"] = feed([pr(body="This construction resolves the Hadamard configuration.")])
+        self.assertEqual(rank_issues({"files": []}, f)[0]["status"], "review")
+        f["issues"] = feed([issue(title="New conjecture", body="> OEIS A067599\n" + checked)])
+        self.assertEqual(rank_issues({"files": [decl()["path"]]}, f)[0]["status"], "collision")
+        f["issues"] = feed([issue(title="New conjecture", body=(
+            "### What is the conjecture\nA description, ideally with some reference to the informal version "
+            "of the conjecture, for instance a to a website, paper or book.\n" + checked))])
+        self.assertEqual(rank_issues({"files": []}, f)[0]["status"], "unknown")
+
     def test_open_issue_claim_without_checkbox(self):
         f = feeds()
         f["issues"] = feed([issue(title="A067599", body="I am working on the proof.")])
