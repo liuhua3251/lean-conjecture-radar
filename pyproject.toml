@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lean-conjecture-radar"
+version = "0.1.0"
+description = "Static Lean declaration inventory and prior-work checks for conjecture contributors"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {file = "LICENSE"}
+dependencies = []
+authors = [{name = "liuhua"}]
+
+[project.scripts]
+conjecture-radar = "conjecture_radar.cli:main"
+
+[project.urls]
+Repository = "https://github.com/liuhua3251/lean-conjecture-radar"
+
+[tool.setuptools.packages.find]
+where = ["src"]
