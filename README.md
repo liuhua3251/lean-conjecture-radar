@@ -17,6 +17,8 @@ bin/conjecture-radar scan-repo "$FC" --out inventory.json
 
 bin/conjecture-radar up-for-grabs --format markdown --out issues.md
 bin/conjecture-radar unclaimed-solved --topic OEIS --ams 11 --status clear --out oeis.json
+bin/conjecture-radar unclaimed-solved --category textbook --format markdown
+bin/conjecture-radar check "Erdős 859" --name Erdos859.erdos_859.variants.positive_density --format markdown
 bin/conjecture-radar html --out radar.html
 bin/conjecture-radar html --offline --out radar-offline.html
 ```
@@ -31,7 +33,8 @@ Open the generated HTML in a browser. Search declaration names, topics, paths an
 |---|---|
 | `scan-repo DIR` | Records the module, namespace, declared and qualified names, declaration kind, first/last lines, line span, category, AMS codes, proof links and literal `sorry`. JSON includes the Lean file list, all project filenames and declaration records. Markdown provides statistics and a declaration table. 加 `--summary` 只输出总数和分类统计。 |
 | `up-for-grabs` | Starts with open, unassigned GitHub issues. Requires a checked availability option in the actual Markdown list. Unchecked template text, quoted examples, code blocks and checked author claims do not qualify. Compares candidates with project filenames and the titles and bodies of PRs in all states. 即使 PR 省略 `Fixes #…`，也会检索带系列名的题号和相关关键词。 |
-| `unclaimed-solved` | Starts with local `research solved` declarations that contain a `sorry` token and have no attached `formal_proof` link. Checks open issues, all PRs, Palomar records and three aggregator trees. `--topic` and `--ams` restrict the results. 候选池只表示值得查重，已有条件证明链接的条目也会排除。 |
+| `unclaimed-solved` | Starts with local declarations that contain a `sorry` token and have no attached `formal_proof` link. Defaults to `research solved`, or filter with repeatable `--category` (`research open`, `textbook`, `test`, `API`, `undergraduate`, `graduate`, `all`). Checks open issues, all PRs, Palomar records and three aggregator trees. `--topic` and `--ams` restrict the results. 候选池只表示值得查重，已有条件证明链接的条目也会排除。 |
+| `check TERMS…` | Checks a single problem ID, keyword query, `--name DECL`, or `--issue N` across local files, issues, PRs, Palomar, and aggregator trees in one report. Supports `--format markdown` and `--fail-on-collision` (exits 1 on `collision`). 按单题或声明名快速核对撞车证据。 |
 | `html --out FILE` | Builds all four views and the source-coverage panel using the same ranking functions as the CLI. 实时来源不可用时仍能浏览真实的本地扫描结果。 |
 
 The CLI defaults to JSON for text reports. Use `--format markdown` for Markdown, `--out` to save, and `--status clear|review|collision|unknown|all` to filter a queue. Topic filters include `Erdős` (or `Erdos`), `Green`, `OEIS` and `Wikipedia`.
@@ -51,9 +54,9 @@ An exact family/number pair such as `A080795` carries more information than an u
 
 ## Sources and caching · 数据源与缓存
 
-GitHub reads use the installed `gh` CLI with `gh api --method GET`. Configure `gh` for GitHub.com if necessary. Palomar uses Python's HTTPS client. Large initial fetches walk all PR pages and read the aggregators' default-branch trees at pinned commits. Incomplete recursive trees are expanded by subtree. A failed read retains available positive evidence; a missing or stale inventory prevents a clear verdict.
+GitHub reads use the installed `gh` CLI with `gh api --method GET` (or `gh api graphql` when `--fast-open-prs` is passed, which only reads open PRs and marks `pulls` coverage incomplete so merged/closed PRs are not silently treated as clear). Transient transport and 5xx errors in `gh` and Palomar HTTP reads are retried with exponential backoff, while HTTP 404/409 and rate limits propagate immediately. Configure `gh` for GitHub.com if necessary. Palomar uses Python's HTTPS client. Large initial fetches walk all PR pages and read the aggregators' default-branch trees at pinned commits. Incomplete recursive trees are expanded by subtree. A failed read retains available positive evidence; a missing or stale inventory prevents a clear verdict.
 
-在线模式需要可用的 GitHub CLI 和网络。Palomar 按游标分页，处理注册表版本变化，并在摘要缩略时读取完整版本记录。缓存按来源和查询范围隔离，默认有效期为 86,400 秒。Linux、macOS 默认缓存路径为 `${XDG_CACHE_HOME:-$HOME/.cache}/conjecture-radar`。用 `--cache-dir DIR` 指定自己的位置，`--refresh` 强制更新，`--offline` 只读缓存。需要把缺失覆盖视为失败时，加 `--require-complete`，程序先输出报告，再返回退出码 3。无网且没有缓存时，Issue 队列可为空；请看 `sources` 的记录。
+在线模式需要可用的 GitHub CLI 和网络。HTTP 与 `gh` 请求会对瞬时传输错误及 5xx 响应自动指数退避重试，HTTP 404/409 与限流立即透传。加 `--fast-open-prs` 可通过 GraphQL 仅拉取开放 PR（单独缓存，并将覆盖度标为不完整）。Palomar 按游标分页，处理注册表版本变化，并在摘要缩略时读取完整版本记录。缓存按来源和查询范围隔离，默认有效期为 86,400 秒。Linux、macOS 默认缓存路径为 `${XDG_CACHE_HOME:-$HOME/.cache}/conjecture-radar`。用 `--cache-dir DIR` 指定自己的位置，`--refresh` 强制更新，`--offline` 只读缓存。需要把缺失覆盖视为失败时，加 `--require-complete`，程序先输出报告，再返回退出码 3。无网且没有缓存时，Issue 队列可为空；请看 `sources` 的记录。
 
 | Inventory | Public source |
 |---|---|

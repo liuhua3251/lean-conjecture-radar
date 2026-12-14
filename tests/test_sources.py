@@ -1,11 +1,14 @@
 import io
 import json
+import ssl
+import subprocess
+from http.client import HTTPException, RemoteDisconnected
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
 from conjecture_radar import sources as s
@@ -157,6 +160,208 @@ class SourcesTest(unittest.TestCase):
             results = s.collect(s.GROUPS, self.cache, offline=True)
         self.assertTrue(all(not item["complete"] for item in results.values()))
         self.assertFalse(self.cache.exists())
+
+    def test_http_retries_transient_errors_with_backoff(self):
+        for err in (
+            URLError("eof"),
+            ssl.SSLError("EOF occurred"),
+            RemoteDisconnected("closed"),
+            TimeoutError("timed out"),
+            HTTPError("https://example.invalid", 503, "busy", {}, None),
+        ):
+            sleeps = []
+            with self.subTest(err=type(err).__name__), patch.object(
+                s, "urlopen", side_effect=[err, err, io.BytesIO(json.dumps({"ok": True}).encode())]
+            ) as mock_open:
+                payload = s._http("https://example.invalid", retries=3, backoff=1.0, sleep=sleeps.append)
+            self.assertEqual(payload, {"ok": True})
+            self.assertEqual(mock_open.call_count, 3)
+            self.assertEqual(sleeps, [1.0, 2.0])
+
+    def test_http_does_not_retry_404_or_409_and_raises_after_exhausting_retries(self):
+        for code in (404, 409):
+            sleeps = []
+            err = HTTPError("https://example.invalid", code, f"err {code}", {}, None)
+            with self.subTest(code=code), patch.object(s, "urlopen", side_effect=err) as mock_open:
+                with self.assertRaises(HTTPError) as ctx:
+                    s._http("https://example.invalid", retries=3, backoff=1.0, sleep=sleeps.append)
+            self.assertEqual(ctx.exception.code, code)
+            self.assertEqual(mock_open.call_count, 1)
+            self.assertEqual(sleeps, [])
+        sleeps = []
+        with patch.object(s, "urlopen", side_effect=[URLError("down")] * 3) as mock_open:
+            with self.assertRaises(URLError):
+                s._http("https://example.invalid", retries=2, backoff=1.0, sleep=sleeps.append)
+        self.assertEqual(mock_open.call_count, 3)
+        self.assertEqual(sleeps, [1.0, 2.0])
+
+    def test_gh_retries_transient_errors_and_never_retries_404_rate_limit_or_missing_exe(self):
+        sleeps = []
+        side = [
+            CompletedProcess([], 1, b"", b"Post EOF"),
+            CompletedProcess([], 1, b"", b"HTTP 502 Bad Gateway"),
+            CompletedProcess([], 0, b'{"ok": 1}', b""),
+        ]
+        with patch.object(s.subprocess, "run", side_effect=side) as m:
+            self.assertEqual(s._gh("repos/a/b", retries=2, backoff=1.0, sleep=sleeps.append), {"ok": 1})
+        self.assertEqual(m.call_count, 3)
+        self.assertEqual(sleeps, [1.0, 2.0])
+
+        sleeps = []
+        with patch.object(s.subprocess, "run",
+                          side_effect=[subprocess.TimeoutExpired("gh", 60),
+                                       CompletedProcess([], 0, b'{"ok": 2}', b"")]) as m:
+            self.assertEqual(s._gh("repos/a/b", retries=2, backoff=0.5, sleep=sleeps.append), {"ok": 2})
+        self.assertEqual(sleeps, [0.5])
+
+        for stderr in (b"HTTP 404 Not Found", b"API rate limit exceeded"):
+            sleeps = []
+            with patch.object(s.subprocess, "run", return_value=CompletedProcess([], 1, b"", stderr)) as m:
+                with self.assertRaises(s.Incomplete):
+                    s._gh("repos/a/b", retries=2, backoff=1.0, sleep=sleeps.append)
+            self.assertEqual(m.call_count, 1)
+            self.assertEqual(sleeps, [])
+
+        with patch.object(s.subprocess, "run", side_effect=FileNotFoundError("no gh")):
+            with self.assertRaises(FileNotFoundError):
+                s._gh("repos/a/b")
+
+    def test_fast_open_prs_graphql_pagination_and_cache_isolation(self):
+        page1 = {
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": {"hasNextPage": True, "endCursor": "CUR1"},
+                        "nodes": [{
+                            "number": 10,
+                            "title": "feat: open PR 10",
+                            "body": "body 10",
+                            "url": "https://github.com/a/b/pull/10",
+                            "isDraft": True,
+                            "author": {"login": "alice"},
+                            "assignees": {"nodes": [{"login": "bob"}]},
+                            "labels": {"nodes": [{"name": "triage"}]},
+                        }],
+                    }
+                }
+            }
+        }
+        page2 = {
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [{
+                            "number": 11,
+                            "title": "feat: open PR 11",
+                            "body": None,
+                            "url": "https://github.com/a/b/pull/11",
+                            "isDraft": False,
+                            "author": None,
+                            "assignees": {"nodes": []},
+                            "labels": {"nodes": []},
+                        }],
+                    }
+                }
+            }
+        }
+        calls = []
+
+        def respond(args, **kwargs):
+            calls.append(args)
+            if "graphql" in args:
+                if "cursor=CUR1" in args:
+                    return process(page2)
+                return process(page1)
+            return process([dict(row(1, merged_at="2026-12-01"), state="closed")])
+
+        with patch.object(s.subprocess, "run", side_effect=respond):
+            fast = s.collect(["pulls"], self.cache, repo="a/b", fast_open_prs=True)["pulls"]
+            rest = s.collect(["pulls"], self.cache, repo="a/b", fast_open_prs=False)["pulls"]
+        self.assertFalse(fast["complete"])
+        self.assertEqual(fast["status"], "live-open-only")
+        self.assertEqual([r["number"] for r in fast["records"]], [10, 11])
+        self.assertEqual(fast["records"][0]["assignees"], ["bob"])
+        self.assertEqual(fast["records"][0]["labels"], ["triage"])
+        self.assertEqual(fast["records"][1]["author"], "")
+        self.assertTrue(rest["complete"])
+        self.assertEqual([r["number"] for r in rest["records"]], [1])
+
+        with patch.object(s.subprocess, "run", side_effect=AssertionError("should use cache")):
+            fast_cached = s.collect(["pulls"], self.cache, repo="a/b", fast_open_prs=True)["pulls"]
+        self.assertFalse(fast_cached["complete"])
+        self.assertEqual(fast_cached["status"], "cached-open-only")
+        self.assertEqual(len(fast_cached["records"]), 2)
+
+    def test_fast_open_prs_graphql_rejects_errors_and_cyclic_cursor(self):
+        with patch.object(s, "_run_gh", return_value={"errors": [{"message": "bad"}]}):
+            res = self.collect("pulls", repo="a/b", fast_open_prs=True)
+        self.assertFalse(res["complete"])
+        self.assertEqual(res["status"], "unavailable")
+
+        cyclic = {
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": {"hasNextPage": True, "endCursor": "SAME"},
+                        "nodes": [{
+                            "number": 10, "title": "t", "body": "",
+                            "url": "https://github.com/a/b/pull/10", "isDraft": False,
+                            "author": {"login": "a"}, "assignees": {"nodes": []},
+                            "labels": {"nodes": []},
+                        }],
+                    }
+                }
+            }
+        }
+        with patch.object(s, "_run_gh", return_value=cyclic):
+            res = self.collect("pulls", repo="a/b", fast_open_prs=True)
+        self.assertFalse(res["complete"])
+        self.assertEqual(res["status"], "partial")
+        self.assertEqual(len(res["records"]), 1)
+
+    def test_http_does_not_retry_client_400_401(self):
+        for code in (400, 401):
+            sleeps = []
+            err = HTTPError("https://example.invalid", code, "client error", {}, None)
+            with patch.object(s, "urlopen", side_effect=err) as mock_open:
+                with self.assertRaises(HTTPError):
+                    s._http("https://example.invalid", retries=3, backoff=1.0, sleep=sleeps.append)
+            self.assertEqual(mock_open.call_count, 1)
+            self.assertEqual(sleeps, [])
+
+    def test_gh_retries_tls_and_connection_reset_messages(self):
+        sleeps = []
+        side = [
+            CompletedProcess([], 1, b"", b"tls handshake timeout"),
+            CompletedProcess([], 1, b"", b"read: connection reset by peer"),
+            CompletedProcess([], 0, b'{"ok": true}', b""),
+        ]
+        with patch.object(s.subprocess, "run", side_effect=side) as m:
+            self.assertEqual(s._gh("repos/a/b", retries=2, backoff=1.0, sleep=sleeps.append), {"ok": True})
+        self.assertEqual(m.call_count, 3)
+        self.assertEqual(sleeps, [1.0, 2.0])
+
+    def test_fast_open_prs_graphql_rejects_empty_nonterminal_and_duplicate_pr(self):
+        empty_page = {
+            "data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": True, "endCursor": "C1"}, "nodes": []
+            }}}
+        }
+        dup_page = {
+            "data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [
+                    {"number": 5, "title": "a", "body": "", "url": "u1", "isDraft": False,
+                     "author": {"login": "x"}, "assignees": {"nodes": []}, "labels": {"nodes": []}},
+                    {"number": 5, "title": "b", "body": "", "url": "u2", "isDraft": False,
+                     "author": {"login": "y"}, "assignees": {"nodes": []}, "labels": {"nodes": []}},
+                ],
+            }}}
+        }
+        for payload, expected_status in ((empty_page, "unavailable"), (dup_page, "partial")):
+            with patch.object(s, "_run_gh", return_value=payload):
+                self.assertEqual(self.collect("pulls", repo="a/b", fast_open_prs=True)["status"], expected_status)
 
     def test_gh_failure_returns_unknown(self):
         with patch.object(s.subprocess, "run", return_value=CompletedProcess([], 1, b"", b"HTTP 403 rate limit")):

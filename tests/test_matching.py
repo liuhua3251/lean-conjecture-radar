@@ -1,6 +1,6 @@
 import unittest
 
-from conjecture_radar.matching import AGGREGATORS, available, identities, rank_issues, rank_solved
+from conjecture_radar.matching import AGGREGATORS, available, check_target, identities, rank_issues, rank_solved
 
 
 def feed(records=(), complete=True):
@@ -155,3 +155,39 @@ class MatchingTest(unittest.TestCase):
         row = rank_solved({"declarations": [decl()]}, f)[0]
         self.assertEqual(row["status"], "review")
         self.assertEqual(row["evidence"][0]["kind"], "claimed-issue")
+
+    def test_check_target_infers_qualified_name_and_clears_when_empty(self):
+        res = check_target(["Erdős 859", "Erdos859.positive_density"], {"files": []}, feeds())
+        self.assertEqual(res["full_name"], "erdos859.positive_density")
+        self.assertEqual(res["status"], "clear")
+        self.assertIn({"family": "Erdős", "id": "859"}, res["identities"])
+
+    def test_check_target_detects_issue_closing_pr(self):
+        f = feeds()
+        f["pulls"] = feed([pr(title="fix typo", body="Fixes #8744", state="open")])
+        res = check_target(["WOWII 189"], {"files": []}, f, number=8744)
+        self.assertEqual(res["status"], "collision")
+        self.assertEqual(res["evidence"][0]["kind"], "open-closing-ref")
+
+    def test_check_target_detects_local_lean_file(self):
+        scan = {"files": ["FormalConjectures/OEIS/67599.lean"]}
+        res = check_target(["OEIS A067599"], scan, feeds())
+        self.assertEqual(res["status"], "collision")
+        self.assertEqual(res["evidence"][0]["source"], "local")
+        self.assertEqual(res["evidence"][0]["kind"], "existing-file")
+
+    def test_check_target_incomplete_aggregator_yields_unknown(self):
+        f = feeds()
+        f[AGGREGATORS[0]] = feed(complete=False)
+        res = check_target(["Erdős 859"], {"files": []}, f)
+        self.assertEqual(res["status"], "unknown")
+        self.assertTrue(any(e["source"] == "coverage" for e in res["evidence"]))
+
+    def test_rank_solved_supports_multiple_categories(self):
+        scan = {"declarations": [
+            decl("A.solved"),
+            {**decl("A.textbook"), "category": "textbook"},
+            {**decl("A.api"), "category": "API"},
+        ]}
+        self.assertEqual([r["name"] for r in rank_solved(scan, feeds(), categories=("textbook", "API"))],
+                         ["api", "textbook"])

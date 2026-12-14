@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import __version__
 from .dashboard import render_html
-from .matching import rank_issues, rank_solved
+from .matching import check_target, rank_issues, rank_solved
 from .scanner import scan_repo
 from .sources import AGGREGATORS, collect
 
@@ -30,6 +30,7 @@ def make_parser():
         ("scan-repo", "Inventory Lean declarations without invoking a toolchain"),
         ("up-for-grabs", "Check unassigned issues explicitly marked up for grabs"),
         ("unclaimed-solved", "Check prior work for locally unproved research-solved declarations"),
+        ("check", "Check a specific problem, issue, or declaration for prior work"),
         ("html", "Build a searchable, self-contained dashboard"),
     ]
     for mode, help_text in modes:
@@ -49,10 +50,26 @@ def make_parser():
             scope.add_argument("--refresh", action="store_true", help="re-fetch even fresh caches")
             sub.add_argument("--ttl", type=int, default=86400, metavar="SECONDS",
                              help="maximum age of a fresh remote cache (default: 86400 seconds)")
+            sub.add_argument("--fast-open-prs", action="store_true",
+                             help="fetch open PRs via GraphQL instead of all PRs via REST; marks pulls coverage incomplete")
             sub.add_argument("--require-complete", action="store_true",
                              help="write the report, then exit 3 if external coverage is incomplete")
         if mode != "html":
             sub.add_argument("--format", choices=("json", "markdown", "md"), default="json")
+        if mode == "unclaimed-solved":
+            sub.add_argument(
+                "--category", action="append",
+                choices=("research solved", "research open", "textbook", "test", "API",
+                         "undergraduate", "graduate", "all"),
+                help="filter declaration category (repeatable; default: 'research solved'; 'all' for any)",
+            )
+        if mode == "check":
+            sub.add_argument("terms", nargs="+", metavar="TERM",
+                             help="problem IDs, keywords, or qualified declaration names")
+            sub.add_argument("--name", help="explicit qualified declaration name")
+            sub.add_argument("--issue", type=int, help="GitHub issue number")
+            sub.add_argument("--fail-on-collision", action="store_true",
+                             help="exit 1 if the verdict is collision")
         if mode in ("up-for-grabs", "unclaimed-solved"):
             sub.add_argument("--topic", help="match a topic, e.g. OEIS, Erdős or Wikipedia")
             sub.add_argument("--ams", type=int, help="filter to an AMS classification number")
@@ -155,6 +172,29 @@ def markdown(command, data):
                     cell(row["full_name"]), cell(row["module"]), row["line"], cell(row["category"]),
                     ams, "yes" if row["formal_proof"] else "", "yes" if row["sorry"] else "",
                     row["lines"]))
+    elif command == "check":
+        lines.extend(["| Source | Status | Complete | Records | Detail |", "|---|---|---|---:|---|"])
+        for name, bucket in data["sources"].items():
+            lines.append("| {} | {} | {} | {} | {} |".format(
+                cell(name), cell(bucket["status"]), "yes" if bucket["complete"] else "no",
+                bucket["count"], cell(bucket.get("detail", ""))))
+        res = data["result"]
+        ident_text = ", ".join(f"{item['family']} {item['id']}" for item in res.get("identities", [])) or "none"
+        lines.extend([
+            "",
+            f"- **Query:** {cell(' '.join(res.get('query', [])))}",
+            f"- **Declaration:** {cell(res.get('full_name') or 'none')}",
+            f"- **Status:** {cell(res['status'])}",
+            f"- **Identities:** {cell(ident_text)}",
+            "",
+            f"## Evidence ({len(res.get('evidence', []))})",
+            "",
+            "| Source | Kind | Match | URL |",
+            "|---|---|---|---|",
+        ])
+        for item in res.get("evidence", []):
+            lines.append("| {} | {} | {} | {} |".format(
+                cell(item["source"]), cell(item["kind"]), cell(item["text"]), cell(item.get("url", ""))))
     else:
         lines.extend(["| Source | Status | Complete | Records | Detail |", "|---|---|---|---:|---|"])
         for name, bucket in data["sources"].items():
@@ -188,22 +228,31 @@ def run(args):
     else:
         issue_mode = args.command in ("up-for-grabs", "html")
         solved_mode = args.command in ("unclaimed-solved", "html")
+        check_mode = args.command == "check"
         names = ["issues", "pulls"]
-        if solved_mode:
+        if solved_mode or check_mode:
             names += ["palomar", *AGGREGATORS]
-        feeds = collect(names, cache, offline=args.offline, refresh=args.refresh, ttl=args.ttl)
+        feeds = collect(
+            names, cache, offline=args.offline, refresh=args.refresh, ttl=args.ttl,
+            fast_open_prs=getattr(args, "fast_open_prs", False),
+        )
         sources = source_summary(feeds)
         complete = all(feeds.get(name, {}).get("complete", False) for name in names)
-        issues = rank_issues(scan, feeds) if issue_mode else []
-        solved = rank_solved(scan, feeds) if solved_mode else []
-        if args.command == "html":
-            data = {"scan": scan, "issues": issues, "solved": solved, "sources": sources,
-                    "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        if check_mode:
+            result = check_target(args.terms, scan, feeds, full_name=args.name or "", number=args.issue)
+            data = {"command": "check", "complete": complete, "sources": sources, "result": result}
         else:
-            results = list(selected(issues if issue_mode else solved, args))
-            data = {"command": args.command, "complete": complete, "sources": sources,
-                    "status_counts": dict(sorted(Counter(r["status"] for r in results).items())),
-                    "results": results}
+            categories = tuple(args.category) if getattr(args, "category", None) else ("research solved",)
+            issues = rank_issues(scan, feeds) if issue_mode else []
+            solved = rank_solved(scan, feeds, categories=categories) if solved_mode else []
+            if args.command == "html":
+                data = {"scan": scan, "issues": issues, "solved": solved, "sources": sources,
+                        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            else:
+                results = list(selected(issues if issue_mode else solved, args))
+                data = {"command": args.command, "complete": complete, "sources": sources,
+                        "status_counts": dict(sorted(Counter(r["status"] for r in results).items())),
+                        "results": results}
     if args.command == "html":
         content = render_html(data)
     elif args.format == "json":
@@ -221,6 +270,8 @@ def run(args):
             print(f"conjecture-radar: could not remember checkout: {exc}", file=sys.stderr)
     if not complete:
         print("conjecture-radar: source coverage is incomplete; see the source statuses.", file=sys.stderr)
+    if args.command == "check" and args.fail_on_collision and data["result"]["status"] == "collision":
+        return 1
     return 3 if getattr(args, "require_complete", False) and not complete else 0
 
 

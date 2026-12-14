@@ -243,6 +243,116 @@ end OeisA12345
                     expected_code=2)
         self.assertEqual(source.read_bytes(), before)
 
+    def test_unclaimed_solved_category_filters(self):
+        extra = self.repo / "FormalConjectures" / "ErdosProblems"
+        extra.mkdir(parents=True)
+        (extra / "859.lean").write_text(
+            """module
+public import FormalConjecturesUtil
+@[expose] public section
+namespace Erdos859
+@[category textbook, AMS 11]
+lemma textbookTodo : True := by
+  sorry
+end Erdos859
+""",
+            encoding="utf-8",
+        )
+        with patch("conjecture_radar.cli.collect", side_effect=self.inventory({})):
+            default_rows = json.loads(self.ranked("unclaimed-solved"))["results"]
+            textbook_rows = json.loads(self.ranked("unclaimed-solved", "--category", "textbook"))["results"]
+            all_rows = json.loads(self.ranked("unclaimed-solved", "--category", "all"))["results"]
+        self.assertEqual([r["name"] for r in default_rows], ["missingProof"])
+        self.assertEqual([r["name"] for r in textbook_rows], ["textbookTodo"])
+        self.assertEqual({r["name"] for r in all_rows}, {"missingProof", "stillOpen", "textbookTodo"})
+
+    def test_check_cli_clear_and_markdown(self):
+        with patch("conjecture_radar.cli.collect", side_effect=self.inventory({})):
+            report = json.loads(self.ranked("check", "Erdos859.positive_density", "Erdős 859"))
+            md = self.ranked("check", "Erdos859.positive_density", "--format", "markdown")
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["result"]["status"], "clear")
+        self.assertEqual(report["result"]["full_name"], "erdos859.positive_density")
+        self.assertIn({"family": "Erdős", "id": "859"}, report["result"]["identities"])
+        self.assertIn("## Evidence (0)", md)
+        self.assertIn("- **Status:** clear", md)
+
+    def test_check_cli_collision_palomar_pr_and_local_fail_on_collision(self):
+        reg_url = "https://palomar-registry.org/entry.html?id=PALOMAR-2026-12-08-000099"
+        feeds = {
+            "palomar": [{
+                "title": "Proof of OeisA12345.missingProof",
+                "theorem_names": ["OeisA12345.missingProof"],
+                "url": reg_url,
+            }],
+            "pulls": [{
+                "number": 8909, "state": "open", "title": "prove OeisA12345.missingProof",
+                "body": "", "url": "https://github.com/google-deepmind/formal-conjectures/pull/8909",
+            }],
+        }
+        with patch("conjecture_radar.cli.collect", side_effect=self.inventory(feeds)):
+            out = self.invoke(
+                "check", "OEIS A012345", "--name", "OeisA12345.missingProof",
+                "--repo-dir", self.repo, "--cache-dir", self.cache, "--offline",
+                "--fail-on-collision", expected_code=1,
+            )
+        report = json.loads(out)
+        self.assertEqual(report["result"]["status"], "collision")
+        urls = {hit["url"] for hit in report["result"]["evidence"]}
+        self.assertIn(reg_url, urls)
+        self.assertIn("https://github.com/google-deepmind/formal-conjectures/pull/8909", urls)
+
+    def test_check_cli_require_complete_and_fast_open_prs_forwarding(self):
+        seen = {}
+
+        def fake_collect(names, cache_dir, *, offline, refresh, ttl, fast_open_prs=False):
+            seen["fast_open_prs"] = fast_open_prs
+            return {
+                name: {
+                    "records": [],
+                    "complete": name != "pulls" or not fast_open_prs,
+                    "status": "live-open-only" if name == "pulls" and fast_open_prs else "live",
+                    "detail": "partial" if name == "pulls" and fast_open_prs else "ok",
+                    "fetched_at": 1700000000,
+                }
+                for name in names
+            }
+
+        with patch("conjecture_radar.cli.collect", side_effect=fake_collect):
+            out = self.invoke(
+                "check", "Erdos 99999", "--repo-dir", self.repo, "--cache-dir", self.cache,
+                "--fast-open-prs", "--require-complete", expected_code=3,
+            )
+        self.assertTrue(seen["fast_open_prs"])
+        report = json.loads(out)
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["result"]["status"], "unknown")
+
+    def test_check_cli_issue_flag_and_markdown_short_alias(self):
+        feeds = {"pulls": [{
+            "number": 9001, "state": "open", "title": "formalize OEIS",
+            "body": "Closes #4242", "url": "https://github.com/google-deepmind/formal-conjectures/pull/9001",
+        }]}
+        with patch("conjecture_radar.cli.collect", side_effect=self.inventory(feeds)):
+            md = self.ranked("check", "OEIS A777777", "--issue", "4242", "--format", "md")
+        self.assertIn("- **Status:** collision", md)
+        self.assertIn("pull/9001", md)
+
+    def test_unclaimed_solved_repeatable_category_and_fast_open_prs(self):
+        calls = []
+
+        def fake_collect(names, cache_dir, *, offline, refresh, ttl, fast_open_prs=False):
+            calls.append(fast_open_prs)
+            return self.inventory({})(names, cache_dir, offline=True)
+
+        with patch("conjecture_radar.cli.collect", side_effect=fake_collect):
+            rows = json.loads(self.ranked(
+                "unclaimed-solved", "--category", "research open", "--category", "research solved",
+                "--fast-open-prs",
+            ))["results"]
+        self.assertEqual(calls, [True])
+        self.assertEqual({r["name"] for r in rows}, {"missingProof", "stillOpen"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -187,13 +187,13 @@ class Entry:
 
 
 class Index:
-    def __init__(self, scan, feeds, with_local=False):
+    def __init__(self, scan, feeds, with_local=False, required=None):
         self.entries = []
         self.by_id = defaultdict(list)
         self.by_token = defaultdict(list)
         self.by_ref = defaultdict(list)
         self.by_name = defaultdict(list)
-        required = ISSUE_FEEDS if with_local else SOLVED_FEEDS
+        required = tuple(required) if required is not None else (ISSUE_FEEDS if with_local else SOLVED_FEEDS)
         self.missing = [name for name in required if not feeds.get(name, {}).get("complete")]
         if with_local:
             for path in scan.get("filenames", scan.get("files", [])):
@@ -377,12 +377,15 @@ def rank_issues(scan, feeds):
     return sorted(rows, key=row_order)
 
 
-def rank_solved(scan, feeds):
+def rank_solved(scan, feeds, categories=("research solved",)):
     index = Index(scan, feeds)
+    allowed = None if (categories is None or "all" in categories) else set(categories)
     rows = []
     for decl in scan.get("declarations", []):
-        if (decl.get("category") != "research solved" or not decl.get("sorry") or
+        if (not decl.get("sorry") or
                 any(decl.get(k) for k in ("formal_proof", "unconditional_formal_proof", "conditional_formal_proof"))):
+            continue
+        if allowed is not None and decl.get("category") not in allowed:
             continue
         path = str(decl.get("path", ""))
         name = str(decl.get("full_name") or decl.get("name") or "")
@@ -396,3 +399,27 @@ def rank_solved(scan, feeds):
         rows.append(dict(decl, title=title, ams=decl.get("ams") or [], topic=topic,
                          status=status, evidence=hits))
     return sorted(rows, key=row_order)
+
+
+def check_target(terms, scan, feeds, *, full_name="", number=None):
+    index = Index(scan, feeds, with_local=True, required=SOLVED_FEEDS)
+    joined = " ".join(str(t) for t in terms if str(t).strip())
+    resolved_name = str(full_name or "").strip()
+    if not resolved_name:
+        for term in terms:
+            found = sorted(qualified_names(str(term)))
+            if found:
+                resolved_name = found[0]
+                break
+    ident = identities(joined) | identities(resolved_name)
+    tokens = words(joined) | words(resolved_name)
+    status, hits = assess(index, ident, tokens, full_name=resolved_name, number=number)
+    return {
+        "query": [str(t) for t in terms],
+        "full_name": resolved_name,
+        "issue_number": number,
+        "identities": [{"family": fam, "id": num} for fam, num in sorted(ident)],
+        "tokens": sorted(tokens),
+        "status": status,
+        "evidence": hits,
+    }

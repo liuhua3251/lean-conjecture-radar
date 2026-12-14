@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import ssl
 import subprocess
 import tempfile
 import time
@@ -38,29 +39,146 @@ def _field(row, key, kind):
     return row[key]
 
 
-def _gh(endpoint):
+def _run_gh(cmd, *, retries=2, backoff=1.0, sleep=time.sleep):
     # Bind to github.com even if the command is run inside an enterprise checkout.
-    result = subprocess.run(
+    total = max(0, retries)
+    for attempt in range(total + 1):
+        try:
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                timeout=60, check=False, env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+            )
+        except subprocess.TimeoutExpired:
+            if attempt < total:
+                sleep(backoff * (2 ** attempt))
+                continue
+            raise Incomplete("gh api timeout") from None
+        if result.returncode:
+            message = result.stderr.decode("utf-8", "replace").lower()
+            status = re.search(r"http\s+(\d{3})", message)
+            code = int(status.group(1)) if status else None
+            rate_limited = "rate limit" in message
+            client_error = code is not None and 400 <= code < 500
+            transient = (code is not None and 500 <= code < 600) or any(
+                word in message for word in (
+                    "eof", "connect", "resolve", "lookup", "timeout",
+                    "timed out", "connection reset", "broken pipe", "tls",
+                )
+            )
+            if attempt < total and not rate_limited and not client_error and transient:
+                sleep(backoff * (2 ** attempt))
+                continue
+            reason = "HTTP " + status.group(1) if status else f"exit {result.returncode}"
+            if rate_limited:
+                reason += ", rate limited"
+            elif any(word in message for word in ("connect", "resolve", "lookup")):
+                reason += ", network unavailable"
+            raise Incomplete("gh api " + reason)
+        return json.loads(result.stdout)
+
+
+def _gh(endpoint, *, retries=2, backoff=1.0, sleep=time.sleep):
+    return _run_gh(
         ["gh", "api", "--hostname", "github.com", "--method", "GET", endpoint],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-        timeout=60, check=False, env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+        retries=retries, backoff=backoff, sleep=sleep,
     )
-    if result.returncode:
-        message = result.stderr.decode("utf-8", "replace").lower()
-        status = re.search(r"http\s+(\d{3})", message)
-        reason = "HTTP " + status.group(1) if status else f"exit {result.returncode}"
-        if "rate limit" in message:
-            reason += ", rate limited"
-        elif any(word in message for word in ("connect", "resolve", "lookup")):
-            reason += ", network unavailable"
-        raise Incomplete("gh api " + reason)
-    return json.loads(result.stdout)
 
 
-def _http(url):
+def _gh_graphql(query, variables=None, *, retries=2, backoff=1.0, sleep=time.sleep):
+    cmd = ["gh", "api", "--hostname", "github.com", "graphql", "-f", f"query={query}"]
+    for key, value in (variables or {}).items():
+        if value is not None:
+            cmd.extend(["-f", f"{key}={value}"])
+    payload = _run_gh(cmd, retries=retries, backoff=backoff, sleep=sleep)
+    _require(isinstance(payload, dict), "graphql response is not an object")
+    _require(not payload.get("errors"), "graphql returned errors")
+    return _field(payload, "data", dict)
+
+
+def _http(url, *, retries=3, backoff=1.0, sleep=time.sleep):
     req = Request(url, headers={"Accept": "application/json", "User-Agent": "lean-conjecture-radar"})
-    with urlopen(req, timeout=30) as response:
-        return json.load(response)
+    total = max(0, retries)
+    for attempt in range(total + 1):
+        try:
+            with urlopen(req, timeout=30) as response:
+                return json.load(response)
+        except HTTPError as err:
+            if 500 <= err.code < 600 and attempt < total:
+                sleep(backoff * (2 ** attempt))
+                continue
+            raise
+        except (URLError, HTTPException, ssl.SSLError, TimeoutError, ConnectionResetError, OSError):
+            if attempt < total:
+                sleep(backoff * (2 ** attempt))
+                continue
+            raise
+
+
+OPEN_PRS_GRAPHQL = """
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: [OPEN], first: 100, after: $cursor, orderBy: {field: CREATED_AT, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        title
+        body
+        url
+        isDraft
+        author { login }
+        assignees(first: 20) { nodes { login } }
+        labels(first: 20) { nodes { name } }
+      }
+    }
+  }
+}
+""".strip()
+
+
+def _open_pulls_graphql(repo, records):
+    owner, name = repo.split("/", 1)
+    seen, seen_cursors, cursor = set(), set(), None
+    while True:
+        data = _gh_graphql(OPEN_PRS_GRAPHQL, {"owner": owner, "name": name, "cursor": cursor})
+        repository = data.get("repository")
+        _require(isinstance(repository, dict), "graphql repository missing")
+        prs = _field(repository, "pullRequests", dict)
+        page_info = _field(prs, "pageInfo", dict)
+        has_next = _field(page_info, "hasNextPage", bool)
+        end_cursor = page_info.get("endCursor")
+        nodes = _field(prs, "nodes", list)
+        for node in nodes:
+            number = _field(node, "number", int)
+            _require(number > 0 and number not in seen, "duplicate or invalid GraphQL PR number")
+            seen.add(number)
+            body = node.get("body")
+            _require("body" in node and (body is None or isinstance(body, str)), "invalid GraphQL PR body")
+            assignee_nodes = _field(_field(node, "assignees", dict), "nodes", list)
+            assignees = [_field(user, "login", str) for user in assignee_nodes]
+            label_nodes = _field(_field(node, "labels", dict), "nodes", list)
+            labels = [_field(label, "name", str) for label in label_nodes]
+            author_obj = node.get("author")
+            author = _field(author_obj, "login", str) if isinstance(author_obj, dict) else ""
+            records.append(dict(
+                number=number,
+                title=_field(node, "title", str),
+                body=body or "",
+                url=_field(node, "url", str),
+                state="open",
+                assignees=assignees,
+                labels=labels,
+                draft=_field(node, "isDraft", bool),
+                author=author,
+                repository=repo,
+            ))
+        if not has_next:
+            return
+        _require(nodes, "empty nonterminal GraphQL PR page")
+        _require(isinstance(end_cursor, str) and end_cursor and end_cursor not in seen_cursors,
+                 "invalid or repeated GraphQL cursor")
+        seen_cursors.add(end_cursor)
+        cursor = end_cursor
 
 
 def _issues_or_pulls(repo, group, records):
@@ -193,11 +311,13 @@ def _aggregator(repo, records):
                                         url=f"https://github.com/{repo}/blob/{commit_sha}/{quote(qualified)}"))
 
 
-def _cache_scope(name, repo):
+def _cache_scope(name, repo, *, fast_open_prs=False):
     if name == "palomar":
         query = REGISTRY + "/api/v1/results?order=registered&trust=all"
     elif name in AGGREGATORS:
         query = f"github.com/{name}:default_branch:all-lean-tree"
+    elif name == "pulls" and fast_open_prs:
+        query = f"github.com/{repo}/pulls?state=open&mode=graphql"
     else:
         state = "open" if name == "issues" else "all"
         query = f"github.com/{repo}/{name}?state={state}&sort=created&direction=asc"
@@ -247,8 +367,9 @@ def _store_cache(path, value):
             os.unlink(temp_path)
 
 
-def _collect_one(name, cache_dir, repo, offline, refresh, ttl):
-    scope = _cache_scope(name, repo)
+def _collect_one(name, cache_dir, repo, offline, refresh, ttl, *, fast_open_prs=False):
+    open_only = name == "pulls" and fast_open_prs
+    scope = _cache_scope(name, repo, fast_open_prs=fast_open_prs)
     path = _cache_path(cache_dir, scope)
     cached = None
     try:
@@ -261,6 +382,9 @@ def _collect_one(name, cache_dir, repo, offline, refresh, ttl):
     stamp = cached["fetched_at"] if cached else None
     fresh = cached is not None and 0 <= time.time() - stamp < ttl
     if fresh and (offline or not refresh):
+        if open_only:
+            return dict(records=cached["records"], complete=False, status="cached-open-only",
+                        detail="open PRs only (GraphQL); merged/closed PRs skipped", fetched_at=stamp)
         return dict(records=cached["records"], complete=True, status="cached", detail="TTL valid", fetched_at=stamp)
     previous = cached["records"] if cached else []
     if offline:
@@ -272,6 +396,8 @@ def _collect_one(name, cache_dir, repo, offline, refresh, ttl):
             _palomar(records)
         elif name in AGGREGATORS:
             _aggregator(name, records)
+        elif open_only:
+            _open_pulls_graphql(repo, records)
         else:
             _issues_or_pulls(repo, name, records)
     except (OSError, ValueError, TypeError, AttributeError, HTTPException, URLError, subprocess.SubprocessError) as error:
@@ -282,17 +408,19 @@ def _collect_one(name, cache_dir, repo, offline, refresh, ttl):
                     status="partial" if merged else "unavailable",
                     detail=f"{type(error).__name__}: {error}", fetched_at=stamp)
     stamp = time.time()
-    detail = "all pages read"
+    detail = "open PRs only (GraphQL); merged/closed PRs skipped" if open_only else "all pages read"
     try:
         _store_cache(path, dict(scope=scope, count=len(records), records=records,
                                 complete=True, fetched_at=stamp))
     except OSError as error:
         detail += f"; cache write failed ({type(error).__name__})"
+    if open_only:
+        return dict(records=records, complete=False, status="live-open-only", detail=detail, fetched_at=stamp)
     return dict(records=records, complete=True, status="live", detail=detail, fetched_at=stamp)
 
 
 def collect(names, cache_dir: Path, *, offline=False, refresh=False, ttl=86400,
-            repo="google-deepmind/formal-conjectures"):
+            repo="google-deepmind/formal-conjectures", fast_open_prs=False):
     """Return selected inventories. Offline never accesses the network or writes a cache."""
     if not SLUG.fullmatch(repo) or any(part in (".", "..") for part in repo.split("/")):
         raise ValueError("expected a GitHub owner/repository")
@@ -302,4 +430,5 @@ def collect(names, cache_dir: Path, *, offline=False, refresh=False, ttl=86400,
     if not math.isfinite(ttl) or ttl < 0:
         raise ValueError("cache TTL must be finite and nonnegative")
     cache_dir = Path(cache_dir)
-    return {name: _collect_one(name, cache_dir, repo, offline, refresh, ttl) for name in names}
+    return {name: _collect_one(name, cache_dir, repo, offline, refresh, ttl, fast_open_prs=fast_open_prs)
+            for name in names}

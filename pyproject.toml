@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lean-conjecture-radar"
-version = "0.1.0"
+version = "0.2.0"
 description = "Static Lean declaration inventory and prior-work checks for conjecture contributors"
 readme = "README.md"
 requires-python = ">=3.9"
