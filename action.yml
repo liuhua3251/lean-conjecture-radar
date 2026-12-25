@@ -1,0 +1,67 @@
+name: "Palomar Readiness Scorer"
+description: "Score Lean 4 conjectures for 8 GB RAM and Palomar formalization readiness without invoking Lean or Lake."
+inputs:
+  path:
+    description: "Directory or .lean file to scan"
+    required: false
+    default: "."
+  top:
+    description: "Maximum number of top-ranked declarations to return"
+    required: false
+    default: ""
+  format:
+    description: "Output format (table, markdown, json, csv)"
+    required: false
+    default: "markdown"
+  min-score:
+    description: "Minimum feasibility score (0-100)"
+    required: false
+    default: "0"
+  exclude-registered:
+    description: "Exclude declarations referencing palomar-registry.org (true/false)"
+    required: false
+    default: "false"
+  github-summary:
+    description: "Append Markdown summary table to GITHUB_STEP_SUMMARY (true/false)"
+    required: false
+    default: "true"
+  out:
+    description: "Optional output file path"
+    required: false
+    default: ""
+  python-version:
+    description: "Python version to set up"
+    required: false
+    default: "3.12"
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+    - name: Run Palomar readiness scorer
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_TOP: ${{ inputs.top }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_EXCLUDE_REGISTERED: ${{ inputs.exclude-registered }}
+        INPUT_GITHUB_SUMMARY: ${{ inputs.github-summary }}
+        INPUT_OUT: ${{ inputs.out }}
+      run: |
+        args=("$INPUT_PATH" "--format" "$INPUT_FORMAT" "--min-score" "$INPUT_MIN_SCORE")
+        if [[ -n "$INPUT_TOP" ]]; then
+          args+=("--top" "$INPUT_TOP")
+        fi
+        if [[ "$INPUT_EXCLUDE_REGISTERED" == "true" ]]; then
+          args+=("--exclude-registered")
+        fi
+        if [[ "$INPUT_GITHUB_SUMMARY" == "true" ]]; then
+          args+=("--github-summary")
+        fi
+        if [[ -n "$INPUT_OUT" ]]; then
+          args+=("--out" "$INPUT_OUT")
+        fi
+        "${{ github.action_path }}/bin/conjecture-radar" readiness "${args[@]}"

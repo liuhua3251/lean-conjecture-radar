@@ -11,6 +11,12 @@ from pathlib import Path
 from . import __version__
 from .dashboard import render_html
 from .matching import check_target, rank_issues, rank_solved
+from .readiness import (
+    assess_readiness,
+    format_readiness_csv,
+    format_readiness_markdown,
+    format_readiness_table,
+)
 from .scanner import scan_repo
 from .sources import AGGREGATORS, collect
 
@@ -75,6 +81,25 @@ def make_parser():
             sub.add_argument("--ams", type=int, help="filter to an AMS classification number")
             sub.add_argument("--status", choices=("all", "clear", "review", "collision", "unknown"),
                              default="all")
+    readiness_sub = commands.add_parser(
+        "readiness",
+        help="Score Lean conjectures for 8 GB RAM / Palomar formalization readiness",
+        description="Score Lean conjectures for 8 GB RAM / Palomar formalization readiness",
+    )
+    readiness_sub.add_argument("path", type=Path, metavar="PATH",
+                               help="directory or .lean file to scan")
+    readiness_sub.add_argument("--top", type=int, default=None, metavar="N",
+                               help="keep only the top N ranked declarations")
+    readiness_sub.add_argument("--format", choices=("table", "markdown", "json", "csv"),
+                               default="table", help="output format (default: table)")
+    readiness_sub.add_argument("--min-score", type=int, default=0, metavar="S",
+                               help="minimum feasibility score (0-100, default: 0)")
+    readiness_sub.add_argument("--exclude-registered", action="store_true",
+                               help="filter out entries referencing palomar-registry.org")
+    readiness_sub.add_argument("--github-summary", action="store_true",
+                               help="append Markdown summary table to $GITHUB_STEP_SUMMARY")
+    readiness_sub.add_argument("--out", type=Path, default=None,
+                               help="output file (default: stdout)")
     return parser
 
 
@@ -212,7 +237,56 @@ def markdown(command, data):
     return "\n".join(lines) + "\n"
 
 
+def append_github_summary(summary_path, markdown_content):
+    summary_file = Path(summary_path).expanduser().resolve()
+    summary_file.parent.mkdir(parents=True, exist_ok=True)
+    prefix = ""
+    if summary_file.exists():
+        existing = summary_file.read_text(encoding="utf-8")
+        if existing and not existing.endswith("\n"):
+            prefix = "\n"
+    with summary_file.open("a", encoding="utf-8") as stream:
+        stream.write(prefix + markdown_content)
+
+
+def run_readiness(args):
+    target = args.path.expanduser().resolve()
+    if not target.exists():
+        raise ValueError("source path does not exist: " + str(target))
+    output = outside_checkout(args.out, target) if args.out else None
+    data = assess_readiness(
+        target,
+        top=args.top,
+        min_score=args.min_score,
+        exclude_registered=args.exclude_registered,
+    )
+    if args.format == "json":
+        content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    elif args.format == "markdown":
+        content = format_readiness_markdown(data)
+    elif args.format == "csv":
+        content = format_readiness_csv(data)
+    else:
+        content = format_readiness_table(data)
+    if output:
+        atomic_text(output, content)
+    else:
+        sys.stdout.write(content)
+    if args.github_summary:
+        summary_env = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+        if summary_env:
+            summary_target = outside_checkout(Path(summary_env), target)
+            md_content = content if args.format == "markdown" else format_readiness_markdown(data)
+            append_github_summary(summary_target, md_content)
+        else:
+            print("conjecture-radar: GITHUB_STEP_SUMMARY is not set; skipping summary append",
+                  file=sys.stderr)
+    return 0
+
+
 def run(args):
+    if args.command == "readiness":
+        return run_readiness(args)
     cache = args.cache_dir.expanduser().resolve()
     root = checkout(args, cache)
     outside_checkout(cache, root)

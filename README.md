@@ -14,6 +14,7 @@ Run the launcher directly from this project. Set `FC` to a local formal-conjectu
 FC=../formal-conjectures
 bin/conjecture-radar scan-repo "$FC" --summary --format markdown
 bin/conjecture-radar scan-repo "$FC" --out inventory.json
+bin/conjecture-radar readiness "$FC" --top 20 --exclude-registered
 
 bin/conjecture-radar up-for-grabs --format markdown --out issues.md
 bin/conjecture-radar unclaimed-solved --topic OEIS --ams 11 --status clear --out oeis.json
@@ -35,9 +36,29 @@ Open the generated HTML in a browser. Search declaration names, topics, paths an
 | `up-for-grabs` | Starts with open, unassigned GitHub issues. Requires a checked availability option in the actual Markdown list. Unchecked template text, quoted examples, code blocks and checked author claims do not qualify. Compares candidates with project filenames and the titles and bodies of PRs in all states. 即使 PR 省略 `Fixes #…`，也会检索带系列名的题号和相关关键词。 |
 | `unclaimed-solved` | Starts with local declarations that contain a `sorry` token and have no attached `formal_proof` link. Defaults to `research solved`, or filter with repeatable `--category` (`research open`, `textbook`, `test`, `API`, `undergraduate`, `graduate`, `all`). Checks open issues, all PRs, Palomar records and three aggregator trees. `--topic` and `--ams` restrict the results. 候选池只表示值得查重，已有条件证明链接的条目也会排除。 |
 | `check TERMS…` | Checks a single problem ID, keyword query, `--name DECL`, or `--issue N` across local files, issues, PRs, Palomar, and aggregator trees in one report. Supports `--format markdown` and `--fail-on-collision` (exits 1 on `collision`). 按单题或声明名快速核对撞车证据。 |
+| `readiness PATH` | Scores `.lean` conjectures (0–100) for 8 GB RAM / Palomar formalization readiness without running Lean. Supports `--top N`, `--format table\|markdown\|json\|csv`, `--min-score S`, `--exclude-registered`, and `--github-summary`. 离线评估命题在 8 GB 内存环境下的可形式化优先级。 |
 | `html --out FILE` | Builds all four views and the source-coverage panel using the same ranking functions as the CLI. 实时来源不可用时仍能浏览真实的本地扫描结果。 |
 
 The CLI defaults to JSON for text reports. Use `--format markdown` for Markdown, `--out` to save, and `--status clear|review|collision|unknown|all` to filter a queue. Topic filters include `Erdős` (or `Erdos`), `Green`, `OEIS` and `Wikipedia`.
+
+### Palomar Readiness (`readiness`) · 可形式化准备度评分
+
+`readiness <dir-or-file>` scans `.lean` files using a comment- and string-safe lexer (skipping `.git`, `.lake`, and `__pycache__`) and scores each `theorem`/`lemma` from `0` to `100` into four 8 GB RAM tiers: `tier-1-fast` (`>= 70`), `tier-2-medium` (`40–69`), `tier-3-heavy` (`< 40`), and `excluded` (already proved with 0 `sorry`, `@[formal_proof]` / `palomar-registry.org`, or `test`/`API`).
+
+```sh
+bin/conjecture-radar readiness "$FC" --top 20 --min-score 70 --exclude-registered --format markdown
+```
+
+Use `--github-summary` to append the Markdown table to `$GITHUB_STEP_SUMMARY`, or use the repository's composite `action.yml` in GitHub Actions:
+
+```yaml
+- uses: liuhua3251/lean-conjecture-radar@v0.3.0
+  with:
+    path: FormalConjectures
+    top: "20"
+    exclude-registered: "true"
+    github-summary: "true"
+```
 
 ### Reading a verdict · 如何阅读查重结论
 
